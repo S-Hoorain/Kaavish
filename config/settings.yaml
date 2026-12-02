@@ -46,9 +46,14 @@ retrieval:
   rrf_k: 60                              # reciprocal rank fusion constant
   rerank:                                # R3 settings (used only when stages.reranker is true)
     model: BAAI/bge-reranker-v2-m3       # multilingual cross-encoder, ~2.3 GB, downloaded on first use
-    top_n: 15                           # candidates re-scored (more = better recall, slower on CPU)
+    top_n: 50                           # candidates re-scored (more = better recall, slower on CPU)
     max_length: 384
     batch_size: 8
+  cite_lane:
+    max_add: 2
+    min_score: 0.0
+  dedupe:
+    min_similarity: 0.9
   # Stage switches (FR-RET-06). Only dense is implemented in R0; the others are extension points
   # and raise NotImplementedError if switched on.
   stages:
@@ -56,7 +61,9 @@ retrieval:
     bm25_fusion: false                   # R1: BM25 + reciprocal rank fusion (FR-RET-03)
     metadata_filter: false               # R2: jurisdiction/status/date policy filter (FR-RET-04)
     reranker: true                      # R3: cross-encoder rerank (FR-RET-05)
-    source_mix: true
+    source_mix: false
+    cite_lane: true
+    dedupe: true
 
 llm:
   # provider and model come from LLM_PROVIDER and LLM_MODEL in .env

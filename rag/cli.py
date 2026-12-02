@@ -43,6 +43,10 @@ def cmd_retrieve(a) -> int:
     print(f"stages: {rr.stages}  timings_ms: {rr.timings_ms}")
     for c in rr.chunks:
         print(f"{c.rank:>2}. {c.score:.4f}  {c.chunk_id:<28} {c.text[:110].replace(chr(10), ' ')}")
+        for d in (c.metadata or {}).get("also_in", []):
+            print(f"    = same text also in {d['chunk_id']}  ({d.get('case_no')}, {d.get('parties')}, {d.get('date')})")
+        if (c.metadata or {}).get("cited_by"):
+            print(f"    ^ added by cite_lane: cited in {', '.join(c.metadata['cited_by'])}")
     return 0
 
 

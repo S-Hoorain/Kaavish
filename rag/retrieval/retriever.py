@@ -15,7 +15,10 @@ Stage order (each stage is a method; disabled stages are skipped and logged as "
 """
 from __future__ import annotations
 
+import json
+import re
 import time
+from difflib import SequenceMatcher
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -60,6 +63,9 @@ class Retriever:
         self.rrf_k = int(rcfg.get("rrf_k", 60))
         self.rerank_cfg = rcfg.get("rerank", {}) or {}
         self.mix_cfg = rcfg.get("source_mix", {}) or {}
+        self.cite_cfg = rcfg.get("cite_lane", {}) or {}
+        self.dedupe_cfg = rcfg.get("dedupe", {}) or {}
+        self._citations: dict[str, list[str]] | None = None
 
     # ---- stages -------------------------------------------------------------------------------
     def normalise_query(self, q: str) -> str:
@@ -164,6 +170,76 @@ class Retriever:
             c.metadata, c.score = meta, round(sc, 6)
         return sorted(top, key=lambda c: c.score, reverse=True)
 
+    @staticmethod
+    def _norm(t: str) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", (t or "").lower()).strip()
+
+    def dedupe(self, chunks: list[RetrievedChunk]) -> list[RetrievedChunk]:
+        """Keep one passage when several have (nearly) the same text, e.g. a judge reusing a paragraph in two
+        cases. The kept passage lists the others in `metadata.also_in` (chunk id, case no., parties, date), so
+        the answer can say the same reasoning appears in more than one case. Order is kept."""
+        min_sim = float(self.dedupe_cfg.get("min_similarity", 0.9))
+        kept: list[tuple[RetrievedChunk, str]] = []
+        for c in chunks:
+            n = self._norm(c.text)
+            twin = next((k for k, kn in kept if SequenceMatcher(None, kn, n, autojunk=False).quick_ratio() >= min_sim
+                         and SequenceMatcher(None, kn, n, autojunk=False).ratio() >= min_sim), None)
+            if twin is None:
+                kept.append((c, n))
+                continue
+            rec = self.store.get(c.chunk_id) or {}
+            meta = dict(twin.metadata or {})
+            meta["also_in"] = meta.get("also_in", []) + [{
+                "chunk_id": c.chunk_id, "case_no": rec.get("case_no"), "parties": rec.get("parties"),
+                "date": rec.get("date"), "score": c.score}]
+            twin.metadata = meta
+        return [k for k, _ in kept]
+
+    def citations(self) -> dict[str, list[str]]:
+        """chunk_id -> statute unit ids it cites, written by scripts/find_citations.py."""
+        if self._citations is None:
+            path = self.s.processed_dir / "citations.json"
+            if not path.exists():
+                raise FileNotFoundError(f"{path} not found. Run: python scripts/find_citations.py")
+            self._citations = json.loads(path.read_text(encoding="utf-8"))
+        return self._citations
+
+    def cite_lane(self, q: str, chunks: list[RetrievedChunk], k: int) -> list[RetrievedChunk]:
+        """Idea B: add the statute sections that the top-k judgments themselves cite. Each added section is
+        scored by the reranker against the question; up to `max_add` with score >= `min_score` replace the
+        lowest-ranked passages. `metadata.cited_by` lists the judgment chunks that cite it."""
+        max_add = int(self.cite_cfg.get("max_add", 2))
+        min_score = float(self.cite_cfg.get("min_score", 0.0))
+        top = chunks[:k]
+        have = {c.chunk_id for c in top}
+        cited_by: dict[str, list[str]] = {}
+        for c in top:
+            for cid in [c.chunk_id] + [d["chunk_id"] for d in (c.metadata or {}).get("also_in", [])]:
+                for u in self.citations().get(cid, []):
+                    if cid not in cited_by.setdefault(u, []):
+                        cited_by[u].append(cid)
+        cand_ids = [cid for u in cited_by for cid in self.store.by_parent.get(u, []) if cid not in have]
+        if not cand_ids:
+            return top
+        got = self.collection.get(ids=cand_ids, include=["metadatas"])
+        meta_by_id = dict(zip(got["ids"], got["metadatas"]))
+        cands = []
+        for cid in cand_ids:
+            rec = self.store.get(cid) or {}
+            units = rec.get("unit_ids") or []
+            meta = {**(meta_by_id.get(cid) or {}), "cited_by": cited_by.get(units[0] if units else "", [])}
+            cands.append(RetrievedChunk(chunk_id=cid, rank=0, score=0.0, text=rec.get("text", ""),
+                                        metadata=meta, unit_ids=units))
+        if self.stages_cfg.get("reranker"):
+            cfg = self.rerank_cfg
+            model = get_reranker(cfg.get("model", "BAAI/bge-reranker-v2-m3"), int(cfg.get("max_length", 512)),
+                                 int(cfg.get("batch_size", 8)), self.s.embed_device)
+            for c, sc in zip(cands, model.score(q, [c.text for c in cands])):
+                c.score = round(sc, 6)
+            cands.sort(key=lambda c: c.score, reverse=True)
+        add = [c for c in cands if c.score >= min_score][:max_add]
+        return top + add
+
     def _is_law(self, c: RetrievedChunk) -> bool:
         types = self.mix_cfg.get("law_doc_types", ["act", "ordinance"])
         return (c.metadata or {}).get("doc_type") in types
@@ -181,7 +257,7 @@ class Retriever:
     # ---- pipeline -------------------------------------------------------------------------------
     def retrieve_with_trace(self, question: str, k: int = 5, filters: dict | None = None) -> RetrievalResult:
         stages = {"query_normaliser": "off", "dense": "on", "bm25_fusion": "off", "metadata_filter": "off",
-                  "reranker": "off", "source_mix": "off"}
+                  "reranker": "off", "source_mix": "off", "dedupe": "off", "cite_lane": "off"}
         mixing = bool(self.stages_cfg.get("source_mix"))
         q = question
         if self.stages_cfg.get("query_normaliser"):
@@ -223,7 +299,17 @@ class Retriever:
         if mixing:
             chunks = self.source_mix(chunks, k)
             stages["source_mix"] = "on"
-        chunks = chunks[:k]
+        if self.stages_cfg.get("dedupe"):
+            t0 = time.perf_counter()
+            chunks = self.dedupe(chunks)
+            timings["dedupe"] = round((time.perf_counter() - t0) * 1000, 1)
+            stages["dedupe"] = "on"
+        if self.stages_cfg.get("cite_lane"):
+            t0 = time.perf_counter()
+            chunks = self.cite_lane(q, chunks, k)
+            timings["cite_lane"] = round((time.perf_counter() - t0) * 1000, 1)
+            stages["cite_lane"] = "on"
+        chunks = chunks if self.stages_cfg.get("cite_lane") else chunks[:k]
         for i, c in enumerate(chunks, start=1):
             c.rank = i
         return RetrievalResult(query=q, chunks=chunks, stages=stages, timings_ms=timings)

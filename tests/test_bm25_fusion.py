@@ -134,3 +134,27 @@ def test_law_lane_adds_statutes_when_main_list_has_none():
     ids = [c.chunk_id for c in out]
     assert ids == ["SHC-L01:1#1", "SHC-L02:1#1", "SHC-L03:1#1", "GWA-1890:17#1", "GWA-1890:12#1"]
     assert out[-1].metadata["law_lane"] is True
+
+
+def test_cite_lane_adds_sections_cited_by_top_judgments(monkeypatch):
+    import rag.retrieval.retriever as retr
+
+    class Store(FakeStore):
+        def __init__(self):
+            super().__init__()
+            self.by_parent = {"GWA-1890:17": ["GWA-1890:17#1"], "GWA-1890:25": ["GWA-1890:25#1"]}
+
+    monkeypatch.setattr(retr, "get_reranker", lambda *a, **k: FakeCrossEncoder())
+    r = make_retriever()
+    r.store, r.s, r.rerank_cfg = Store(), _S(), {}
+    r.stages_cfg = {"reranker": True}
+    r.cite_cfg = {"max_add": 1, "min_score": 0.0}
+    r._citations = {"SHC-L16#3": ["GWA-1890:17", "GWA-1890:25"]}
+    top = [RetrievedChunk("SHC-L16#3", 1, 0.9, DOCS["SHC-L16#3"], {}, ["SHC-L16"]),
+           RetrievedChunk("CONST:63A#1", 2, 0.5, DOCS["CONST:63A#1"], {}, ["CONST:63A"]),
+           RetrievedChunk("GWA-1890:25#1", 3, 0.4, DOCS["GWA-1890:25#1"], {}, ["GWA-1890:25"])]
+    out = r.cite_lane("welfare of the minor guardian", top, 3)
+    ids = [c.chunk_id for c in out]
+    assert ids == ["SHC-L16#3", "CONST:63A#1", "GWA-1890:17#1"]     # s.17 replaces the last slot
+    assert out[-1].metadata["cited_by"] == ["SHC-L16#3"]
+    assert r.cite_lane("q", top, 3) is not None and "GWA-1890:25#1" not in [c.chunk_id for c in out[:2]]
